@@ -81,9 +81,21 @@ Releases are managed by `release-please` and derived from Conventional Commits.
 3. Review that draft PR, mark it ready, approve, and merge it when you want to release.
 4. The merge triggers tag creation (`vX.Y.Z`) and GitHub Release publication.
 
+### Releasing by hand
+
+Use this where `release-please` is not running, such as on a fork.
+
+1. Set the new version in `custom_components/eon_next/manifest.json`, `custom_components/eon_next/const.py`, `.release-please-manifest.json`, and a new top `## [X.Y.Z]` heading in `CHANGELOG.md`.
+2. Merge to `main`.
+3. Publish a GitHub release with the tag `vX.Y.Z`.
+4. Check that `release-zip.yml` attached `eon_next.zip` to the release. HACS downloads fail with a 404 without it.
+
+GitHub Actions must be enabled on a fork (**Actions** tab) before any workflow runs.
+
 Workflow/config files:
 
 - `.github/workflows/release-please.yml`
+- `.github/workflows/release-zip.yml`
 - `release-please-config.json`
 - `.release-please-manifest.json`
 
