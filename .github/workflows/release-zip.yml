@@ -1,0 +1,39 @@
+name: Release Zip
+
+# Attaches the `eon_next.zip` asset HACS downloads (hacs.json: zip_release) to
+# releases published by hand. Releases created by release-please.yml use
+# GITHUB_TOKEN, which does not trigger this workflow; that one attaches its own.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  attach-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Warn if the tag does not match the integration version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(jq -r .version custom_components/eon_next/manifest.json)"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::warning::Release tag $TAG does not match manifest.json version $version"
+          fi
+
+      # Zip the contents of the integration dir so files sit at the zip root.
+      - name: Build and attach HACS zip asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cd custom_components/eon_next
+          zip -r "$RUNNER_TEMP/eon_next.zip" .
+          gh release upload "$TAG" "$RUNNER_TEMP/eon_next.zip" --clobber

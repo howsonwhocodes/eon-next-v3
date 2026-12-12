@@ -75,6 +75,7 @@ Notes:
 - `commit-conventions.yml`: commit message and PR title conventional checks.
 - `metadata-consistency.yml`: manifest/changelog/release-manifest version lockstep validation.
 - `release-please.yml`: release PR orchestration and release publication.
+- `release-zip.yml`: attaches the `eon_next.zip` HACS asset to releases published by hand.
 - `frontend.yml`: frontend lint, format, typecheck, and build (triggers on `frontend/` changes).
 
 Agents should not bypass these workflows; local success is necessary but not sufficient.
