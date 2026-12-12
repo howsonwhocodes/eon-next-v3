@@ -41,7 +41,7 @@
 
 ## Logging and Security
 
-- Never log credentials, access tokens, refresh tokens, or raw auth payloads.
+- Never log API keys, credentials, access tokens, refresh tokens, or raw auth payloads.
 - Log API failures with enough context to debug (`operation`, `meter/serial`, status category), but sanitize sensitive values.
 - Prefer `debug` level for transient fallback-path noise.
 

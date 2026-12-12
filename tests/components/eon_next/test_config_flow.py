@@ -14,19 +14,19 @@ from unittest.mock import patch
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER
+from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE, SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import recorder as recorder_helper
 from homeassistant.setup import async_setup_component
 
 from custom_components.eon_next.const import (
-    CONF_EMAIL,
-    CONF_PASSWORD,
+    CONF_API_KEY,
     CONF_REFRESH_TOKEN,
     DOMAIN,
 )
-from custom_components.eon_next.eonnext import EonNextApiError
+from custom_components.eon_next.eonnext import EonNextApiError, EonNextAuthError
 
 
 @pytest.fixture(autouse=True)
@@ -58,27 +58,36 @@ def _mock_entry_lifecycle() -> Generator[None, None, None]:
 
 
 class _FakeFlowApi:
-    """Stand-in for EonNext used inside the config flow's credential check."""
+    """Stand-in for EonNext used inside the config flow's key check."""
 
     def __init__(
         self,
         *,
         success: bool = True,
         token: str = "new-refresh-token",
+        accounts: list[str] | None = None,
         raises: Exception | None = None,
+        accounts_raises: Exception | None = None,
     ) -> None:
         self._success = success
         self._raises = raises
+        self._accounts = ["A-1"] if accounts is None else accounts
+        self._accounts_raises = accounts_raises
         self.auth: dict[str, Any] = {"refresh": {"token": token}}
+        self.keys: list[str] = []
         self.closed = False
 
-    async def login_with_username_and_password(
-        self, email: str, password: str, initialise: bool = False
-    ) -> bool:
-        del email, password, initialise
+    async def login_with_api_key(self, api_key: str, initialise: bool = True) -> bool:
+        assert initialise is False
+        self.keys.append(api_key)
         if self._raises is not None:
             raise self._raises
         return self._success
+
+    async def async_get_account_numbers(self) -> list[str]:
+        if self._accounts_raises is not None:
+            raise self._accounts_raises
+        return self._accounts
 
     async def async_close(self) -> None:
         self.closed = True
@@ -105,180 +114,202 @@ async def _ensure_recorder(hass: HomeAssistant) -> None:
     await hass.data[recorder_helper.DATA_RECORDER].db_connected
 
 
-@pytest.mark.asyncio
-async def test_user_flow_creates_entry(
-    hass: HomeAssistant, enable_custom_integrations: None
-) -> None:
-    """A successful login creates an entry with a lowercased email + token."""
-    del enable_custom_integrations
+def _legacy_entry(hass: HomeAssistant, *, account: str | None = None) -> MockConfigEntry:
+    """Add an email/password entry, optionally with its balance entity."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="user@example.com",
+        data={
+            "email": "user@example.com",
+            "password": "old",
+            CONF_REFRESH_TOKEN: "old-rt",
+        },
+    )
+    entry.add_to_hass(hass)
+    if account is not None:
+        er.async_get(hass).async_get_or_create(
+            "sensor", DOMAIN, f"{account}__account_balance", config_entry=entry
+        )
+    return entry
+
+
+async def _submit_user(hass: HomeAssistant, fake: _FakeFlowApi) -> Any:
     await _ensure_recorder(hass)
-    with _patch_api(_FakeFlowApi(token="rt-1")):
+    with _patch_api(fake):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": SOURCE_USER}
         )
         assert result["type"] == FlowResultType.FORM
-
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "User@Example.com", CONF_PASSWORD: "secret"},
+        return await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_API_KEY: "  sk_live_new  "}
         )
+
+
+async def _submit_update(
+    hass: HomeAssistant, entry: MockConfigEntry, source: str, fake: _FakeFlowApi
+) -> Any:
+    await _ensure_recorder(hass)
+    with _patch_api(fake):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": source, "entry_id": entry.entry_id},
+            data=entry.data if source == SOURCE_REAUTH else None,
+        )
+        assert result["type"] == FlowResultType.FORM
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_API_KEY: "sk_live_new"}
+        )
+        await hass.async_block_till_done()
+        return result
+
+
+@pytest.mark.asyncio
+async def test_user_flow_creates_entry(
+    hass: HomeAssistant, enable_custom_integrations: None
+) -> None:
+    """A valid key creates an entry keyed by account number."""
+    del enable_custom_integrations
+    fake = _FakeFlowApi(token="rt-1", accounts=["A-1", "A-2"])
+    result = await _submit_user(hass, fake)
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["data"][CONF_EMAIL] == "user@example.com"
-    assert result["data"][CONF_PASSWORD] == "secret"
-    assert result["data"][CONF_REFRESH_TOKEN] == "rt-1"
+    assert result["data"] == {CONF_API_KEY: "sk_live_new", CONF_REFRESH_TOKEN: "rt-1"}
+    assert result["result"].unique_id == "A-1"
+    assert fake.keys == ["sk_live_new"]
+    assert fake.closed is True
 
 
 @pytest.mark.asyncio
-async def test_user_flow_invalid_auth(
-    hass: HomeAssistant, enable_custom_integrations: None
+@pytest.mark.parametrize(
+    ("fake", "error"),
+    [
+        (_FakeFlowApi(success=False), "invalid_auth"),
+        (_FakeFlowApi(accounts_raises=EonNextAuthError("no")), "invalid_auth"),
+        (_FakeFlowApi(raises=EonNextApiError("boom")), "cannot_connect"),
+        (_FakeFlowApi(accounts_raises=EonNextApiError("boom")), "cannot_connect"),
+        (_FakeFlowApi(accounts=[]), "no_accounts"),
+        (_FakeFlowApi(raises=RuntimeError("boom")), "unknown"),
+    ],
+)
+async def test_user_flow_errors(
+    hass: HomeAssistant,
+    enable_custom_integrations: None,
+    fake: _FakeFlowApi,
+    error: str,
 ) -> None:
-    """Bad credentials keep the form open with an invalid_auth error."""
+    """Failures keep the form open with a matching error."""
     del enable_custom_integrations
-    await _ensure_recorder(hass)
-    with _patch_api(_FakeFlowApi(success=False)):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": SOURCE_USER}
-        )
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "wrong"},
-        )
+    result = await _submit_user(hass, fake)
 
     assert result["type"] == FlowResultType.FORM
-    assert result["errors"] == {"base": "invalid_auth"}
-
-
-@pytest.mark.asyncio
-async def test_user_flow_cannot_connect(
-    hass: HomeAssistant, enable_custom_integrations: None
-) -> None:
-    """A transport error surfaces as cannot_connect, not a crash."""
-    del enable_custom_integrations
-    await _ensure_recorder(hass)
-    with _patch_api(_FakeFlowApi(raises=EonNextApiError("boom"))):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": SOURCE_USER}
-        )
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "secret"},
-        )
-
-    assert result["type"] == FlowResultType.FORM
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": error}
+    assert fake.closed is True
 
 
 @pytest.mark.asyncio
 async def test_user_flow_duplicate_aborts(
     hass: HomeAssistant, enable_custom_integrations: None
 ) -> None:
-    """Re-adding an already-configured email aborts on the unique_id."""
+    """Any overlap with an existing entry's accounts aborts."""
     del enable_custom_integrations
-    await _ensure_recorder(hass)
-    existing = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id="user@example.com",
-        data={CONF_EMAIL: "user@example.com", CONF_PASSWORD: "x"},
-    )
-    existing.add_to_hass(hass)
+    MockConfigEntry(
+        domain=DOMAIN, unique_id="A-2", data={CONF_API_KEY: "x"}
+    ).add_to_hass(hass)
 
-    with _patch_api(_FakeFlowApi()):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": SOURCE_USER}
-        )
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "secret"},
-        )
+    result = await _submit_user(hass, _FakeFlowApi(accounts=["A-1", "A-2"]))
 
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "already_configured"
 
 
 @pytest.mark.asyncio
-async def test_reauth_updates_entry(
-    hass: HomeAssistant,
-    enable_custom_integrations: None,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_user_flow_aborts_for_unmigrated_legacy_entry(
+    hass: HomeAssistant, enable_custom_integrations: None
 ) -> None:
-    """A successful re-auth updates the entry's password and refresh token."""
+    """Adding an account still held by an email-based entry aborts."""
     del enable_custom_integrations
-    await _ensure_recorder(hass)
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id="user@example.com",
-        data={
-            CONF_EMAIL: "user@example.com",
-            CONF_PASSWORD: "old",
-            CONF_REFRESH_TOKEN: "old-rt",
-        },
+    _legacy_entry(hass, account="A-1")
+
+    result = await _submit_user(hass, _FakeFlowApi())
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", ["A-1", None])
+async def test_reauth_migrates_legacy_entry(
+    hass: HomeAssistant, enable_custom_integrations: None, account: str | None
+) -> None:
+    """Re-auth stores the key, drops the password and re-keys the entry."""
+    del enable_custom_integrations
+    entry = _legacy_entry(hass, account=account)
+
+    result = await _submit_update(
+        hass, entry, SOURCE_REAUTH, _FakeFlowApi(token="fresh-rt")
     )
-    entry.add_to_hass(hass)
-
-    # Don't actually reload (which would run full setup) during the test.
-    monkeypatch.setattr(
-        hass.config_entries, "async_schedule_reload", lambda *a, **k: None, raising=False
-    )
-
-    with _patch_api(_FakeFlowApi(token="fresh-rt")):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN,
-            context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id},
-            data=entry.data,
-        )
-        assert result["type"] == FlowResultType.FORM
-        assert result["step_id"] == "reauth_confirm"
-
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "newpass"},
-        )
 
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
-    assert entry.data[CONF_PASSWORD] == "newpass"
-    assert entry.data[CONF_REFRESH_TOKEN] == "fresh-rt"
+    assert dict(entry.data) == {
+        CONF_API_KEY: "sk_live_new",
+        CONF_REFRESH_TOKEN: "fresh-rt",
+    }
+    assert entry.unique_id == "A-1"
 
 
+@pytest.mark.asyncio
 async def test_reauth_rejects_different_account(
-    hass: HomeAssistant,
-    enable_custom_integrations: None,
-    monkeypatch: pytest.MonkeyPatch,
+    hass: HomeAssistant, enable_custom_integrations: None
 ) -> None:
-    """Re-auth with a different account's email aborts on unique_id mismatch."""
+    """A key from another account leaves the entry untouched."""
     del enable_custom_integrations
-    await _ensure_recorder(hass)
+    entry = _legacy_entry(hass, account="A-1")
+
+    result = await _submit_update(
+        hass, entry, SOURCE_REAUTH, _FakeFlowApi(accounts=["B-1"])
+    )
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "account_mismatch"
+    assert entry.data["password"] == "old"
+    assert entry.unique_id == "user@example.com"
+
+
+@pytest.mark.asyncio
+async def test_reauth_rejects_account_owned_by_another_entry(
+    hass: HomeAssistant, enable_custom_integrations: None
+) -> None:
+    """Two entries must not end up covering the same account."""
+    del enable_custom_integrations
+    MockConfigEntry(
+        domain=DOMAIN, unique_id="A-1", data={CONF_API_KEY: "x"}
+    ).add_to_hass(hass)
+    entry = _legacy_entry(hass)
+
+    result = await _submit_update(hass, entry, SOURCE_REAUTH, _FakeFlowApi())
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+    assert entry.unique_id == "user@example.com"
+
+
+@pytest.mark.asyncio
+async def test_reconfigure_replaces_key_and_keeps_unique_id(
+    hass: HomeAssistant, enable_custom_integrations: None
+) -> None:
+    """A new account sorting first must not change the entry's unique_id."""
+    del enable_custom_integrations
     entry = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id="user@example.com",
-        data={
-            CONF_EMAIL: "user@example.com",
-            CONF_PASSWORD: "old",
-            CONF_REFRESH_TOKEN: "old-rt",
-        },
+        domain=DOMAIN, unique_id="A-2", data={CONF_API_KEY: "sk_live_old"}
     )
     entry.add_to_hass(hass)
 
-    monkeypatch.setattr(
-        hass.config_entries, "async_schedule_reload", lambda *a, **k: None, raising=False
+    result = await _submit_update(
+        hass, entry, SOURCE_RECONFIGURE, _FakeFlowApi(accounts=["A-1", "A-2"])
     )
 
-    with _patch_api(_FakeFlowApi(token="fresh-rt")):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN,
-            context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id},
-            data=entry.data,
-        )
-        assert result["step_id"] == "reauth_confirm"
-
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            {CONF_EMAIL: "other@example.com", CONF_PASSWORD: "newpass"},
-        )
-
     assert result["type"] == FlowResultType.ABORT
-    assert result["reason"] == "reauth_account_mismatch"
-    # Original entry is untouched.
-    assert entry.data[CONF_EMAIL] == "user@example.com"
-    assert entry.data[CONF_PASSWORD] == "old"
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_API_KEY] == "sk_live_new"
+    assert entry.unique_id == "A-2"

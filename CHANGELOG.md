@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 This project is a fork of [madmachinations/eon-next-v2](https://github.com/madmachinations/eon-next-v2), maintained by [@monsagri](https://github.com/monsagri).
 
+## [Unreleased]
+
+### ⚠ BREAKING CHANGES
+
+* **auth:** log in with an E.ON Next API key instead of an email and password, which E.ON no longer accepts. Existing installs are prompted to re-authenticate with a key; entities, history and options are kept, and the stored email and password are removed
+
+### Features
+
+* **auth:** add a reconfigure flow for replacing the API key
+
+### Bug Fixes
+
+* **auth:** read the refresh token expiry as a timestamp, and log in again with the API key when a refresh token is rejected instead of prompting for re-authentication
+* **auth:** treat HTTP 403, 429 and 5xx login responses as temporary instead of as rejected credentials
+
 ## [1.10.0](https://github.com/monsagri/eon-next-v2/compare/v1.9.3...v1.10.0) (2026-07-11)
 
 

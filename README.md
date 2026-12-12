@@ -104,7 +104,7 @@ When SmartFlex devices are available: smart‑charging schedule status, next cha
 
 ### Reliability
 
-- Home Assistant re‑auth support for password changes.
+- API‑key login with Home Assistant re‑auth and reconfigure support for replacing the key.
 - Transient connectivity failures during login defer setup instead of invalidating stored credentials.
 - Auth/login GraphQL requests retry once over IPv4 after connector‑level network‑unreachable failures.
 
@@ -132,7 +132,18 @@ resources:
 ## Requirements
 
 - Home Assistant `2026.3.0` or newer (which requires Python 3.14).
-- An active E.ON Next account.
+- An active E.ON Next account and its [API key](#getting-an-api-key).
+
+## Getting an API key
+
+E.ON Next no longer accepts an email and password through its API, so the integration logs in with your account's API key (it starts with `sk_live_`). E.ON has no page for creating one, so use a helper:
+
+- **Browser helper (desktop):** follow the [`get_api_key.py` instructions](https://github.com/savagelands-net/homeassistant-eon-next#getting-an-api-key) in the savagelands-net/homeassistant-eon-next project. You sign in on E.ON's own website in a temporary browser window and the script creates the key. This is a third‑party script, so review it before running it.
+- **EnergyDock app (iOS/Android):** open **Account Details → API Key**. This only works if your account can still sign in to the app.
+
+Save the key in a password manager: E.ON only shows it in full once.
+
+> **Important:** E.ON allows one live API key per account. Creating a new key immediately stops the old one working in every other app that uses it, so reuse your existing key if you have it.
 
 ## Install with HACS (recommended)
 
@@ -154,7 +165,7 @@ Or add it manually:
 4. Find **Eon Next Integration** in HACS and install it.
 5. Restart Home Assistant.
 6. Go to **Settings → Devices & Services → Add Integration**.
-7. Search for **Eon Next** and complete login.
+7. Search for **Eon Next** and enter your [API key](#getting-an-api-key).
 
 ## Manual installation
 
@@ -164,7 +175,11 @@ Or add it manually:
 
 ## Reauthentication
 
-If credentials expire or your password changes, Home Assistant prompts for re‑authentication. Open the integration card and complete the re‑auth flow to restore updates.
+If E.ON rejects your API key, Home Assistant prompts for re‑authentication. Open the integration card and enter a valid key to restore updates. To replace a key before that happens, choose **Reconfigure** from the integration's menu.
+
+### Upgrading from email and password login
+
+**Do not delete the integration.** After updating and restarting, Home Assistant asks you to re‑authenticate: enter your [API key](#getting-an-api-key). Your entities, history, and options are kept, and the stored email and password are removed.
 
 ## Historical backfill (configurable)
 
