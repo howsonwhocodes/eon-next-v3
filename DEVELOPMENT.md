@@ -44,7 +44,8 @@ python3 .github/scripts/check_release_metadata.py
 - Install in a Home Assistant test instance via `custom_components`.
 - Confirm config flow works for:
   - First-time login.
-  - Re-auth (changed credentials).
+  - Re-auth (rejected API key, and entries created with email/password).
+  - Reconfigure (replacing the API key).
 - Confirm entity updates for:
   - Meter readings.
   - Daily consumption fallback path.

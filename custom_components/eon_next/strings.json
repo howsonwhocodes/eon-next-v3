@@ -1,30 +1,38 @@
 {
     "config": {
         "abort": {
+            "account_mismatch": "This API key belongs to a different E.ON Next account. Use a key from the original account.",
+            "already_configured": "This account is already configured. To change its API key, reconfigure the existing entry.",
             "reauth_successful": "Re-authentication was successful",
-            "reauth_account_mismatch": "The credentials belong to a different E.ON Next account. Re-authenticate with the original account."
+            "reconfigure_successful": "API key updated"
         },
         "error": {
             "cannot_connect": "Unable to connect to E.ON Next API",
-            "invalid_auth": "Authentication failed",
-            "unknown": "An unexpected error occurred"
+            "invalid_auth": "E.ON Next rejected this API key",
+            "unknown": "An unexpected error occurred",
+            "no_accounts": "No E.ON Next accounts were found for this API key"
         },
         "step": {
             "reauth_confirm": {
                 "data": {
-                    "email": "Email address",
-                    "password": "Password"
+                    "api_key": "API key"
                 },
-                "description": "Your login is no longer valid. Re-enter your credentials to reconnect.",
+                "description": "E.ON Next needs a valid API key (it starts with `sk_live_`). Email and password login is no longer supported. Your entities and history are kept. [How to get an API key]({help_url})",
                 "title": "Reauthenticate Eon Next"
+            },
+            "reconfigure": {
+                "data": {
+                    "api_key": "API key"
+                },
+                "description": "Enter the new API key for this account. [How to get an API key]({help_url})",
+                "title": "Update API key"
             },
             "user": {
                 "data": {
-                    "email": "Email address",
-                    "password": "Password"
+                    "api_key": "API key"
                 },
-                "description": "Login to your Eon Next account.",
-                "title": "Login"
+                "description": "Enter your E.ON Next API key (it starts with `sk_live_`). [How to get an API key]({help_url})",
+                "title": "Connect Eon Next"
             }
         }
     },

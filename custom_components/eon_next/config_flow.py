@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import logging
 from typing import Any
 
@@ -11,9 +12,16 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import callback
-import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
+    API_KEY_HELP_URL,
+    CONF_API_KEY,
     CONF_BACKFILL_CHUNK_DAYS,
     CONF_BACKFILL_DELAY_SECONDS,
     CONF_BACKFILL_ENABLED,
@@ -21,8 +29,6 @@ from .const import (
     CONF_BACKFILL_REBUILD_STATISTICS,
     CONF_BACKFILL_REQUESTS_PER_RUN,
     CONF_BACKFILL_RUN_INTERVAL_MINUTES,
-    CONF_EMAIL,
-    CONF_PASSWORD,
     CONF_REFRESH_TOKEN,
     CONF_SHOW_CARD,
     CONF_SHOW_PANEL,
@@ -37,9 +43,36 @@ from .const import (
     DEFAULT_SHOW_PANEL,
     DOMAIN,
 )
-from .eonnext import EonNext, EonNextApiError
+from .eonnext import EonNext, EonNextApiError, EonNextAuthError
 
 _LOGGER = logging.getLogger(__name__)
+
+
+_API_KEY_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_API_KEY): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+    }
+)
+_ACCOUNT_BALANCE_SUFFIX = "__account_balance"
+
+
+@dataclass(slots=True)
+class _ValidatedKey:
+    """Result of logging in with an API key."""
+
+    api_key: str
+    refresh_token: str
+    account_numbers: list[str]
+
+    @property
+    def entry_data(self) -> dict[str, str]:
+        """Return the config entry data to store."""
+        return {
+            CONF_API_KEY: self.api_key,
+            CONF_REFRESH_TOKEN: self.refresh_token,
+        }
 
 
 class EonNextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -53,69 +86,90 @@ class EonNextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Return options flow for this handler."""
         return EonNextOptionsFlow()
 
-    async def _validate_credentials(self, email: str, password: str) -> str | None:
-        """Validate credentials against E.ON Next.
-
-        Returns the refresh token on success, or None on failure.
-        """
+    async def _validate_api_key(
+        self, api_key: str
+    ) -> tuple[_ValidatedKey | None, dict[str, str]]:
+        """Log in with the key and return the result plus any form errors."""
         api = EonNext()
         try:
-            success = await api.login_with_username_and_password(
-                email,
-                password,
-                initialise=False,
+            if not await api.login_with_api_key(api_key, initialise=False):
+                return None, {"base": "invalid_auth"}
+            account_numbers = await api.async_get_account_numbers()
+            if not account_numbers:
+                return None, {"base": "no_accounts"}
+            return (
+                _ValidatedKey(api_key, api.auth["refresh"]["token"], account_numbers),
+                {},
             )
-            if success:
-                return api.auth["refresh"]["token"]
-            return None
+        except EonNextAuthError as err:
+            _LOGGER.debug("API key validation was rejected: %s", err)
+            return None, {"base": "invalid_auth"}
         except EonNextApiError as err:
-            _LOGGER.debug("API/connection error during credential validation: %s", err)
-            raise
+            _LOGGER.debug("API error during API key validation: %s", err)
+            return None, {"base": "cannot_connect"}
         except Exception:  # pylint: disable=broad-except
             _LOGGER.exception("Unexpected error during authentication")
-            raise
+            return None, {"base": "unknown"}
         finally:
             await api.async_close()
+
+    def _known_account_numbers(self, entry: ConfigEntry) -> set[str]:
+        """Return the E.ON account numbers an existing entry is known to cover.
+
+        Entries created with email/password use the email as their unique_id,
+        so their accounts are recovered from the account balance entities.
+        """
+        known = {
+            entity.unique_id.removesuffix(_ACCOUNT_BALANCE_SUFFIX)
+            for entity in er.async_entries_for_config_entry(
+                er.async_get(self.hass), entry.entry_id
+            )
+            if entity.unique_id.endswith(_ACCOUNT_BALANCE_SUFFIX)
+        }
+        if entry.unique_id and "@" not in entry.unique_id:
+            known.add(entry.unique_id)
+        return known
+
+    def _accounts_in_use(
+        self, account_numbers: list[str], exclude: ConfigEntry | None = None
+    ) -> bool:
+        """Return True if another entry already covers any of these accounts."""
+        return any(
+            self._known_account_numbers(entry).intersection(account_numbers)
+            for entry in self._async_current_entries()
+            if exclude is None or entry.entry_id != exclude.entry_id
+        )
+
+    def _show_api_key_form(self, step_id: str, errors: dict[str, str]):
+        """Show the API key form."""
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=_API_KEY_SCHEMA,
+            errors=errors,
+            description_placeholders={"help_url": API_KEY_HELP_URL},
+        )
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         """Invoked when a user initiates a flow via the user interface."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            email = user_input[CONF_EMAIL].strip().lower()
-            password = user_input[CONF_PASSWORD]
+            validated, errors = await self._validate_api_key(
+                user_input[CONF_API_KEY].strip()
+            )
+            if validated is not None:
+                await self.async_set_unique_id(validated.account_numbers[0])
+                self._abort_if_unique_id_configured()
+                # One key can cover several accounts, and older entries are
+                # not keyed by account number, so compare accounts as well.
+                if self._accounts_in_use(validated.account_numbers):
+                    return self.async_abort(reason="already_configured")
 
-            await self.async_set_unique_id(email)
-            self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title="Eon Next", data=validated.entry_data
+                )
 
-            try:
-                refresh_token = await self._validate_credentials(email, password)
-            except EonNextApiError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                errors["base"] = "unknown"
-            else:
-                if refresh_token is not None:
-                    return self.async_create_entry(
-                        title="Eon Next",
-                        data={
-                            CONF_EMAIL: email,
-                            CONF_PASSWORD: password,
-                            CONF_REFRESH_TOKEN: refresh_token,
-                        },
-                    )
-                errors["base"] = "invalid_auth"
-
-        return self.async_show_form(
-            step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_EMAIL): cv.string,
-                    vol.Required(CONF_PASSWORD): cv.string,
-                }
-            ),
-            errors=errors,
-        )
+        return self._show_api_key_form("user", errors)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]):
         """Handle initiation of re-auth flow."""
@@ -125,52 +179,53 @@ class EonNextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ):
         """Handle confirmation of re-auth flow."""
+        return await self._async_update_api_key(
+            "reauth_confirm", self._get_reauth_entry(), user_input
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ):
+        """Let the user replace the API key."""
+        return await self._async_update_api_key(
+            "reconfigure", self._get_reconfigure_entry(), user_input
+        )
+
+    async def _async_update_api_key(
+        self,
+        step_id: str,
+        entry: ConfigEntry,
+        user_input: dict[str, Any] | None,
+    ):
+        """Validate a replacement key and store it on an existing entry."""
         errors: dict[str, str] = {}
 
-        reauth_entry = self._get_reauth_entry()
-        existing_email = reauth_entry.data[CONF_EMAIL]
-
         if user_input is not None:
-            email = user_input[CONF_EMAIL].strip().lower()
-            password = user_input[CONF_PASSWORD]
+            validated, errors = await self._validate_api_key(
+                user_input[CONF_API_KEY].strip()
+            )
+            if validated is not None:
+                # Stay on the same account: rebinding the entry to another one
+                # would mix two accounts' entities and statistics.
+                accounts = set(validated.account_numbers)
+                known = self._known_account_numbers(entry)
+                if known and not known & accounts:
+                    return self.async_abort(reason="account_mismatch")
+                if self._accounts_in_use(validated.account_numbers, exclude=entry):
+                    return self.async_abort(reason="already_configured")
 
-            # Reauth must stay on the same account: if the user submits a
-            # different email, abort instead of silently rebinding the entry to
-            # another account (which would leave unique_id pointing at A while
-            # its data belongs to B - duplicate entries and colliding
-            # meter-serial unique_ids follow).
-            await self.async_set_unique_id(email)
-            self._abort_if_unique_id_mismatch(reason="reauth_account_mismatch")
+                # Replace (not merge) the data so a legacy email and password
+                # are dropped, and move email unique_ids to an account number.
+                unique_id = (
+                    entry.unique_id
+                    if entry.unique_id in accounts
+                    else validated.account_numbers[0]
+                )
+                return self.async_update_reload_and_abort(
+                    entry, unique_id=unique_id, data=validated.entry_data
+                )
 
-            try:
-                refresh_token = await self._validate_credentials(email, password)
-            except EonNextApiError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                errors["base"] = "unknown"
-            else:
-                if refresh_token is not None:
-                    return self.async_update_reload_and_abort(
-                        reauth_entry,
-                        data_updates={
-                            CONF_EMAIL: email,
-                            CONF_PASSWORD: password,
-                            CONF_REFRESH_TOKEN: refresh_token,
-                        },
-                        reason="reauth_successful",
-                    )
-                errors["base"] = "invalid_auth"
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_EMAIL, default=existing_email): cv.string,
-                    vol.Required(CONF_PASSWORD): cv.string,
-                }
-            ),
-            errors=errors,
-        )
+        return self._show_api_key_form(step_id, errors)
 
 
 class EonNextOptionsFlow(config_entries.OptionsFlow):

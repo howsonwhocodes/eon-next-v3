@@ -113,6 +113,24 @@ query getAccountAgreements($accountNumber: String!) {
 """
 
 
+LOGIN_API_KEY_MUTATION = """
+mutation loginApiKey($input: ObtainJSONWebTokenInput!) {
+  obtainKrakenToken(input: $input) {
+    payload
+    refreshExpiresIn
+    refreshToken
+    token
+    __typename
+  }
+}
+"""
+
+# Kraken error codes meaning the submitted credential was rejected. E.ON sends
+# these with HTTP 200 and messages that do not always mention authentication.
+_LOGIN_REJECTED_CODES = frozenset(
+    {"KT-CT-1134", "KT-CT-1135", "KT-CT-1138", "KT-CT-1139"}
+)
+
 # Treat the access token as expired this many seconds before its real
 # expiry, so a token is proactively refreshed rather than sent moments
 # before it lapses (or being rejected under mild server clock skew).
@@ -149,8 +167,7 @@ class EonNext:
     """API client for E.ON Next."""
 
     def __init__(self):
-        self.username = ""
-        self.password = ""
+        self.api_key = ""
         self._session: aiohttp.ClientSession | None = None
         self._auth_lock = asyncio.Lock()
         self._on_token_update: Callable[[str], None] | None = None
@@ -192,6 +209,18 @@ class EonNext:
                 return True
         return False
 
+    @staticmethod
+    def _has_login_rejection(errors: Any) -> bool:
+        """Return True if login errors mean the credential itself is invalid."""
+        if not isinstance(errors, list):
+            return False
+        return any(
+            isinstance(error, dict)
+            and isinstance(error.get("extensions"), dict)
+            and error["extensions"].get("errorCode") in _LOGIN_REJECTED_CODES
+            for error in errors
+        )
+
     def __current_timestamp(self) -> int:
         return int(datetime.datetime.now().timestamp())
 
@@ -212,7 +241,8 @@ class EonNext:
             access_token = kraken_token["token"]
             access_expires = payload["exp"]
             refresh_token = kraken_token["refreshToken"]
-            refresh_expires_in = kraken_token["refreshExpiresIn"]
+            # Despite its name, E.ON returns this as an absolute Unix timestamp.
+            refresh_expires = kraken_token["refreshExpiresIn"]
         except (KeyError, TypeError) as err:
             raise EonNextAuthError(
                 "Malformed authentication token payload"
@@ -226,7 +256,7 @@ class EonNext:
             },
             "refresh": {
                 "token": refresh_token,
-                "expires": issued_at + refresh_expires_in,
+                "expires": refresh_expires,
             },
         }
         if self._on_token_update is not None:
@@ -255,17 +285,20 @@ class EonNext:
             return False
         return True
 
+    async def __renew_access_token(self) -> None:
+        """Obtain a new access token. Must be called with the auth lock held.
+
+        Falls back to the API key when E.ON rejects the refresh token, since
+        the key stays valid and no user action is needed.
+        """
+        if self.__refresh_token_is_valid() and await self.__login_with_refresh_token():
+            return
+        await self.login_with_api_key(initialise=False)
+
     async def __auth_token(self) -> str:
         async with self._auth_lock:
             if not self.__auth_token_is_valid():
-                if self.__refresh_token_is_valid():
-                    await self.__login_with_refresh_token()
-                else:
-                    await self.login_with_username_and_password(
-                        self.username,
-                        self.password,
-                        initialise=False,
-                    )
+                await self.__renew_access_token()
 
             if not self.__auth_token_is_valid():
                 raise EonNextAuthError("Unable to authenticate")
@@ -285,14 +318,7 @@ class EonNext:
             # Drop the cached access token so the refresh cannot short-circuit.
             self.auth["token"]["token"] = None
             self.auth["token"]["expires"] = None
-            if self.__refresh_token_is_valid():
-                await self.__login_with_refresh_token()
-            else:
-                await self.login_with_username_and_password(
-                    self.username,
-                    self.password,
-                    initialise=False,
-                )
+            await self.__renew_access_token()
             return self.__auth_token_is_valid()
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -339,9 +365,20 @@ class EonNext:
                                 continue
                         raise EonNextAuthError("Authentication rejected by API")
 
+                    if not authenticated:
+                        if response.status == 401:
+                            raise EonNextAuthError("Login rejected by API")
+                        # E.ON's CDN intermittently answers logins with a 403
+                        # block page. That says nothing about the credential,
+                        # so treat it as transient like a 429 or 5xx.
+                        if response.status in (403, 429) or response.status >= 500:
+                            raise EonNextApiError(
+                                f"Login request returned status {response.status}"
+                            )
+
                     try:
                         result = await response.json(content_type=None)
-                    except aiohttp.ContentTypeError as err:
+                    except (aiohttp.ContentTypeError, ValueError) as err:
                         text = await response.text()
                         _LOGGER.debug(
                             "Non-JSON response for %s (status %s): %s",
@@ -384,35 +421,30 @@ class EonNext:
                 _LOGGER.error("GraphQL request failed for %s: %s", operation, err)
                 raise EonNextApiError(f"API request failed: {err}") from err
 
-    async def login_with_username_and_password(
+    async def login_with_api_key(
         self,
-        username: str | None = None,
-        password: str | None = None,
+        api_key: str | None = None,
         initialise: bool = True,
     ) -> bool:
-        if username is not None:
-            self.username = username
-        if password is not None:
-            self.password = password
+        """Exchange the account API key for a Kraken token.
+
+        Returns ``False`` when E.ON rejects the key. Raises
+        ``EonNextApiError`` for anything else (rate limiting, outages), so a
+        transient failure never prompts the user for a new key.
+        """
+        if api_key is not None:
+            self.api_key = api_key
 
         try:
             result = await self._graphql_post(
-                "loginEmailAuthentication",
-                "mutation loginEmailAuthentication($input: ObtainJSONWebTokenInput!) {obtainKrakenToken(input: $input) {    payload    refreshExpiresIn    refreshToken    token    __typename}}",
-                {
-                    "input": {
-                        "email": self.username,
-                        "password": self.password,
-                    }
-                },
+                "loginApiKey",
+                LOGIN_API_KEY_MUTATION,
+                {"input": {"APIKey": self.api_key}},
                 False,
             )
         except EonNextAuthError:
             self.__reset_authentication()
             return False
-        except EonNextApiError:
-            # API/transient error - don't destroy auth state.
-            raise
 
         if self._json_contains_key_chain(result, ["data", "obtainKrakenToken", "token"]):
             self.__store_authentication(result["data"]["obtainKrakenToken"])
@@ -420,16 +452,12 @@ class EonNext:
                 await self.__init_accounts()
             return True
 
-        errors = result.get("errors")
-        if isinstance(errors, list):
-            summary: Any = [
-                e.get("message", "error") for e in errors if isinstance(e, dict)
-            ] or "Unknown error"
-        else:
-            summary = "Unknown error"
-        _LOGGER.error("Authentication failed: %s", summary)
-        self.__reset_authentication()
-        return False
+        if self._has_login_rejection(result.get("errors")):
+            _LOGGER.error("E.ON Next rejected the API key")
+            self.__reset_authentication()
+            return False
+
+        raise EonNextApiError("API-key login did not return a token")
 
     async def login_with_refresh_token(self, token: str) -> bool:
         return await self.__login_with_refresh_token(True, token)
@@ -504,6 +532,14 @@ class EonNext:
             await account._load_meters()
             await account._load_ev_chargers()
             self.accounts.append(account)
+
+    async def async_get_account_numbers(self) -> list[str]:
+        """Return the account numbers visible to the authenticated user."""
+        return sorted(
+            str(info["number"])
+            for info in await self.__get_account_info()
+            if info.get("number")
+        )
 
     async def async_get_account_balances(self) -> dict[str, Any]:
         """Return latest account balances keyed by account number."""

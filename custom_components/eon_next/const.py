@@ -4,9 +4,9 @@ DOMAIN = "eon_next"
 INTEGRATION_VERSION = "1.10.0"  # x-release-please-version
 
 # Authentication
-CONF_EMAIL = "email"
-CONF_PASSWORD = "password"
+CONF_API_KEY = "api_key"
 CONF_REFRESH_TOKEN = "refresh_token"
+API_KEY_HELP_URL = "https://github.com/howsonwhocodes/eon-next-v3#getting-an-api-key"
 
 # Frontend / dashboard
 CONF_SHOW_PANEL = "show_panel"

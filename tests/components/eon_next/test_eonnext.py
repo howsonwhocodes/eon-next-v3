@@ -58,12 +58,14 @@ class _FakeSession:
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self._responses = list(responses)
         self.headers_seen: list[dict[str, str]] = []
+        self.payloads_seen: list[dict[str, Any]] = []
 
     def get(self, _url: str, params=None, headers=None) -> _FakeResponse:
         self.headers_seen.append(headers or {})
         return self._responses.pop(0)
 
     def post(self, _url: str, json=None, headers=None) -> _FakeResponse:
+        self.payloads_seen.append(json or {})
         self.headers_seen.append(headers or {})
         return self._responses.pop(0)
 
@@ -92,8 +94,8 @@ async def test_refresh_token_login_propagates_api_error_and_preserves_auth() -> 
 
 
 @pytest.mark.asyncio
-async def test_password_login_propagates_api_error_and_preserves_auth() -> None:
-    """EonNextApiError during password login should propagate without resetting auth."""
+async def test_api_key_login_propagates_api_error_and_preserves_auth() -> None:
+    """EonNextApiError during API-key login should propagate without resetting auth."""
     api = EonNext()
     api.auth = {
         "issued": 1000000000,
@@ -105,7 +107,7 @@ async def test_password_login_propagates_api_error_and_preserves_auth() -> None:
     )
 
     with pytest.raises(EonNextApiError, match="server unavailable"):
-        await api.login_with_username_and_password("a@b.com", "pw", initialise=False)
+        await api.login_with_api_key("sk_live_x", initialise=False)
 
     # Auth state must NOT have been reset.
     assert api.auth["refresh"]["token"] == "saved-refresh"
@@ -143,7 +145,7 @@ async def test_force_token_refresh_obtains_new_token() -> None:
                 "obtainKrakenToken": {
                     "token": "new-jwt",
                     "refreshToken": "new-refresh",
-                    "refreshExpiresIn": 7200,
+                    "refreshExpiresIn": now + 7200,
                     "payload": {"iat": now, "exp": now + 3600},
                 }
             }
@@ -213,6 +215,132 @@ async def test_graphql_retries_once_on_401_then_succeeds() -> None:
     assert result == {"data": {"ok": True}}
     api._force_token_refresh.assert_awaited_once()
     assert len(session.headers_seen) == 2
+
+
+# --- API-key login ---
+
+
+def _token_response(now: int, *, suffix: str = "new") -> _FakeResponse:
+    return _FakeResponse(
+        200,
+        {
+            "data": {
+                "obtainKrakenToken": {
+                    "token": f"jwt-{suffix}",
+                    "refreshToken": f"refresh-{suffix}",
+                    # E.ON sends an absolute timestamp despite the name.
+                    "refreshExpiresIn": now + 7200,
+                    "payload": {"iat": now, "exp": now + 3600},
+                }
+            }
+        },
+    )
+
+
+def _error_response(message: str, code: str) -> _FakeResponse:
+    return _FakeResponse(
+        200,
+        {
+            "data": {"obtainKrakenToken": None},
+            "errors": [{"message": message, "extensions": {"errorCode": code}}],
+        },
+    )
+
+
+def _use_session(api: EonNext, responses: list[_FakeResponse]) -> _FakeSession:
+    session = _FakeSession(responses)
+    api._get_session = AsyncMock(return_value=session)  # type: ignore[method-assign]
+    return session
+
+
+@pytest.mark.asyncio
+async def test_api_key_login_sends_key_and_stores_token() -> None:
+    """The key is exchanged for a token and the refresh expiry is absolute."""
+    api = EonNext()
+    now = api._EonNext__current_timestamp()  # type: ignore[attr-defined]
+    session = _use_session(api, [_token_response(now)])
+
+    assert await api.login_with_api_key("sk_live_x", initialise=False) is True
+
+    assert session.payloads_seen[0]["variables"] == {"input": {"APIKey": "sk_live_x"}}
+    assert session.headers_seen == [{}]
+    assert api.auth["token"]["token"] == "jwt-new"
+    assert api.auth["refresh"]["expires"] == now + 7200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _error_response("Invalid data.", "KT-CT-1139"),
+        _error_response("Authentication failed.", "KT-CT-0000"),
+        _FakeResponse(401),
+    ],
+)
+async def test_api_key_login_returns_false_when_key_rejected(
+    response: _FakeResponse,
+) -> None:
+    """A rejected key is reported as an auth failure, not an API error."""
+    api = EonNext()
+    _use_session(api, [response])
+    assert await api.login_with_api_key("sk_live_x", initialise=False) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _FakeResponse(403),
+        _FakeResponse(429),
+        _FakeResponse(503),
+        _error_response("Too many requests.", "KT-CT-1199"),
+    ],
+)
+async def test_api_key_login_raises_api_error_when_transient(
+    response: _FakeResponse,
+) -> None:
+    """CDN blocks, rate limits and outages must not look like a bad key."""
+    api = EonNext()
+    _use_session(api, [response])
+    with pytest.raises(EonNextApiError):
+        await api.login_with_api_key("sk_live_x", initialise=False)
+
+
+@pytest.mark.asyncio
+async def test_login_with_non_json_body_raises_api_error() -> None:
+    """An HTML body that cannot be decoded stays inside the error taxonomy."""
+    api = EonNext()
+    response = _FakeResponse(200)
+    response.json = AsyncMock(side_effect=ValueError("not json"))  # type: ignore[method-assign]
+    _use_session(api, [response])
+    with pytest.raises(EonNextApiError, match="Invalid API response"):
+        await api.login_with_api_key("sk_live_x", initialise=False)
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_token_falls_back_to_api_key() -> None:
+    """An expired refresh token is recovered with the key, without re-auth."""
+    api = EonNext()
+    api.api_key = "sk_live_x"
+    now = _seed_valid_auth(api)
+    api.auth["token"]["expires"] = 0
+    session = _use_session(
+        api,
+        [
+            _error_response("Invalid data.", "KT-CT-1135"),
+            _token_response(now, suffix="from-key"),
+            _FakeResponse(200, {"data": {"ok": True}}),
+        ],
+    )
+
+    assert await api._graphql_post("op", "query {}", {}) == {"data": {"ok": True}}
+
+    assert [p["operationName"] for p in session.payloads_seen] == [
+        "refreshToken",
+        "loginApiKey",
+        "op",
+    ]
+    assert session.headers_seen[-1] == {"authorization": "JWT jwt-from-key"}
 
 
 # --- #53: filter out inactive (replaced) meters ---

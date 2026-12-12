@@ -37,7 +37,7 @@ Core outcomes:
 ## Domain-Specific Data Flow
 
 - Authentication:
-  - Primary: email/password login.
+  - Primary: account API key (`sk_live_...`) exchanged for a Kraken token.
   - Session continuity: refresh token persistence in config entry data.
 - Consumption fetching order:
   - REST half-hourly first.

@@ -12,12 +12,12 @@ The integration currently provides cloud-polled monitoring for EON Next accounts
 - Services exposed: `add_cost_tracker`, `reset_cost_tracker`, `update_cost_tracker`
 - Options flow: panel visibility, card visibility, backfill configuration
 - Default polling interval: 30 minutes
-- Auth: email/password with refresh token persistence
+- Auth: API key with refresh token persistence
 
 ## Implemented Setup and Account Handling
 
-- Home Assistant config flow with credential validation
-- Re-auth flow for credential refresh
+- Home Assistant config flow with API key validation
+- Re-auth and reconfigure flows for replacing the API key
 - Multiple account support (all discovered accounts are loaded)
 - Refresh token persistence to reduce full re-login frequency
 - Options flow for panel visibility, card registration visibility, and historical backfill configuration
